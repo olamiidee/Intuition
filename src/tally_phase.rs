@@ -1,61 +1,115 @@
 use anyhow::Result;
 use seda_sdk_rs::{elog, get_reveals, log, Process};
 
+#[derive(Debug)]
+struct SentimentData {
+    sentiment_score: i32,  // -100 to +100
+    confidence: u32,       // 0-100
+    volume: u32,           // number of mentions analyzed
+}
+
 /**
  * Executes the tally phase within the SEDA network.
- * This phase aggregates the results (e.g., price data) revealed during the execution phase,
- * calculates the median value, and submits it as the final result.
- * Note: The number of reveals depends on the replication factor set in the data request parameters.
+ * This phase aggregates the sentiment results revealed during the execution phase,
+ * calculates the median sentiment value, and submits it as the final result.
  */
 pub fn tally_phase() -> Result<()> {
-    // Tally inputs can be retrieved from Process.getInputs(), though it is unused in this example.
-    // let tally_inputs = Process::get_inputs();
-
     // Retrieve consensus reveals from the tally phase.
     let reveals = get_reveals()?;
-    let mut prices: Vec<u128> = Vec::new();
+    let mut sentiment_data: Vec<SentimentData> = Vec::new();
 
-    // Iterate over each reveal, parse its content as an unsigned integer (u128), and store it in the prices array.
+    // Iterate over each reveal, parse its content as sentiment data, and store it.
     for reveal in reveals {
-        let price_bytes_slice: [u8; 16] = match reveal.body.reveal.try_into() {
+        let reveal_bytes: [u8; 16] = match reveal.body.reveal.try_into() {
             Ok(value) => value,
             Err(_err) => {
-                // We should always handle a reveal body with care and not exit/panic when parsing went wrong
-                // It's better to skip that reveal
                 elog!("Reveal body could not be casted to u128");
                 continue;
             }
         };
 
-        let price = u128::from_le_bytes(price_bytes_slice);
-        log!("Received price: {}", price);
+        let packed_result = u128::from_le_bytes(reveal_bytes);
+        let sentiment = unpack_sentiment_result(packed_result);
+        
+        log!("Received sentiment: score={}, confidence={}, volume={}", 
+             sentiment.sentiment_score, sentiment.confidence, sentiment.volume);
 
-        prices.push(price);
+        sentiment_data.push(sentiment);
     }
 
-    if prices.is_empty() {
-        // If no valid prices were revealed, report an error indicating no consensus.
+    if sentiment_data.is_empty() {
         Process::error("No consensus among revealed results".as_bytes());
         return Ok(());
     }
 
-    // If there are valid prices revealed, calculate the median price from price reports.
-    let final_price = median(prices);
+    // Calculate the median sentiment score
+    let final_sentiment = median_sentiment(&sentiment_data);
+    
+    // Calculate weighted average confidence and total volume
+    let total_confidence = sentiment_data.iter().map(|s| s.confidence).sum::<u32>();
+    let total_volume = sentiment_data.iter().map(|s| s.volume).sum::<u32>();
+
+    // Calculate final aggregated sentiment
+    let final_confidence = total_confidence / sentiment_data.len() as u32;
+    let final_volume = total_volume;
+    
+    // Determine market sentiment signal
+    let sentiment_signal = if final_sentiment >= 20 {
+        "BULLISH"
+    } else if final_sentiment <= -20 {
+        "BEARISH"
+    } else {
+        "NEUTRAL"
+    };
+    
+    log!("Final sentiment: score={}, confidence={}, volume={}, signal={}", 
+         final_sentiment, final_confidence, final_volume, sentiment_signal);
+
+    // Pack the final result
+    let final_result = pack_sentiment_result(final_sentiment, final_confidence, final_volume);
 
     // Report the successful result in the tally phase, encoding the result as bytes.
-    // Encoding result with big endian to decode from EVM contracts.
-    Process::success(&final_price.to_be_bytes());
+    Process::success(&final_result.to_be_bytes());
 
     Ok(())
 }
 
-fn median(mut nums: Vec<u128>) -> u128 {
-    nums.sort();
-    let middle = nums.len() / 2;
-
-    if nums.len() % 2 == 0 {
-        return (nums[middle - 1] + nums[middle]) / 2;
+fn unpack_sentiment_result(packed: u128) -> SentimentData {
+    let bytes = packed.to_le_bytes();
+    
+    let sentiment_bytes: [u8; 4] = [bytes[0], bytes[1], bytes[2], bytes[3]];
+    let confidence_bytes: [u8; 4] = [bytes[4], bytes[5], bytes[6], bytes[7]];
+    let volume_bytes: [u8; 4] = [bytes[8], bytes[9], bytes[10], bytes[11]];
+    
+    SentimentData {
+        sentiment_score: i32::from_le_bytes(sentiment_bytes),
+        confidence: u32::from_le_bytes(confidence_bytes),
+        volume: u32::from_le_bytes(volume_bytes),
     }
+}
 
-    nums[middle]
+fn pack_sentiment_result(sentiment: i32, confidence: u32, volume: u32) -> u128 {
+    let sentiment_bytes = sentiment.to_le_bytes();
+    let confidence_bytes = confidence.to_le_bytes();
+    let volume_bytes = volume.to_le_bytes();
+    
+    let mut result = [0u8; 16];
+    result[0..4].copy_from_slice(&sentiment_bytes);
+    result[4..8].copy_from_slice(&confidence_bytes);
+    result[8..12].copy_from_slice(&volume_bytes);
+    
+    u128::from_le_bytes(result)
+}
+
+fn median_sentiment(sentiments: &[SentimentData]) -> i32 {
+    let mut scores: Vec<i32> = sentiments.iter().map(|s| s.sentiment_score).collect();
+    scores.sort();
+    
+    let middle = scores.len() / 2;
+    
+    if scores.len() % 2 == 0 {
+        (scores[middle - 1] + scores[middle]) / 2
+    } else {
+        scores[middle]
+    }
 }
